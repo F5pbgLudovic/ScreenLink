@@ -4,6 +4,9 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -11,6 +14,8 @@ namespace ScreenLinkPC
 {
     sealed class MainForm : Form
     {
+        public const string Version = "2.2";
+        const string Title = "ScreenLink V" + Version + " @F5PBG 2026";
         readonly Settings st = Settings.Load();
         readonly VideoView view = new VideoView();
         readonly Panel top = new Panel();
@@ -18,7 +23,7 @@ namespace ScreenLinkPC
         readonly ToolStripStatusLabel lbl = new ToolStripStatusLabel();
         ComboBox cbMode, cbSize, cbFps, cbRate, cbDev;
         TextBox tbHost, tbPin;
-        CheckBox chkAudio, chkFinger, chkMute, chkMuteTel, chkNoNotif;
+        CheckBox chkAudio, chkFinger, chkMute, chkMuteTel, chkNoNotif, chkNoSleep;
         bool dndOk = true;
         Button btnConnect;
         CheckBox chkAuto;
@@ -29,7 +34,6 @@ namespace ScreenLinkPC
         string lastFail = "";
 
         Link link;
-        MfDecoder dec;
         AudioOut aout;
         readonly object decLock = new object();
         volatile bool connecting;
@@ -40,10 +44,35 @@ namespace ScreenLinkPC
         int curW, curH;
         bool loading = true;
         bool restoredGeom;
+        bool shownOnce;
+        bool barsHidden;                 // commandes masquées : la fenêtre ne montre que le téléphone
+        bool lost;                       // la liaison est tombée toute seule : « interrompue » plutôt qu'« absence »
+        bool stale;                      // plus rien reçu du téléphone depuis quelques secondes
+        bool asleep, knowsAwake;         // écran du téléphone éteint ; knowsAwake : l'application sait le dire
+        ContextMenuStrip viewMenu;
+        Button btnUpdate;
+        volatile Updater.Found found;    // version plus récente publiée sur GitHub
+        bool updating;
+        int untilCheck;                  // secondes avant la prochaine recherche automatique
 
-        public MainForm()
+        // sens PC → téléphone
+        public readonly PcServer Server;
+        Button btnServer;
+        NotifyIcon tray;
+        ServerForm serverForm;
+        bool startHidden, quitting, trayHintShown;
+        string lastClient = "";
+
+        public MainForm(bool hidden, string[] args)
         {
-            Text = "ScreenLink V1.3 @F5PBG 2026";
+            Server = new PcServer(st);
+            Server.LoopbackOnly = Array.IndexOf(args, "/srv-loopback") >= 0;   // essais
+            Server.ForceGdi = Array.IndexOf(args, "/srv-gdi") >= 0;
+            Server.SoftwareOnly = Array.IndexOf(args, "/srv-soft") >= 0;
+            Injector.DryRun = Array.IndexOf(args, "/srv-dryinput") >= 0;
+            startHidden = hidden;
+
+            Text = Title;
             Icon = SystemIcons.Application;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
             BackColor = Color.FromArgb(24, 28, 36);
@@ -66,6 +95,10 @@ namespace ScreenLinkPC
             view.Touch = delegate(int a, float x, float y) { if (link != null) link.Touch(a, x, y); };
             view.Wheel = delegate(float x, float y, int dx, int dy, bool c) { if (link != null) link.Scroll(x, y, dx, dy, c); };
             view.Key = delegate(int k) { if (link != null) link.Key(k); };
+            view.WakeRequest = delegate { K(Link.KEY_WAKE); };
+            view.MenuRequest = ShowViewMenu;
+            barsHidden = st.BarsHidden;
+            if (barsHidden) { top.Visible = false; strip.Visible = false; }
 
             Rectangle saved = new Rectangle(st.X, st.Y, Math.Max(st.W, 1), Math.Max(st.H, 1));
             bool visibleSaved = false;
@@ -79,10 +112,233 @@ namespace ScreenLinkPC
             else CenterToScreen();
             loading = false;
             SetStatus(L.T("Non connecté", "Not connected"));
-            Shown += delegate { if (st.Host.Length == 0 && st.Mode == "wifi") tbHost.Focus(); if (Array.IndexOf(Environment.GetCommandLineArgs(), "/connect") > 0) { wantLink = true; Connect(); } };
+            Shown += delegate
+            {
+                shownOnce = true;
+                FixRows();
+                if (st.Host.Length == 0 && st.Mode == "wifi") tbHost.Focus();
+                if (Array.IndexOf(Environment.GetCommandLineArgs(), "/connect") > 0) { wantLink = true; Connect(); }
+                if (Array.IndexOf(Environment.GetCommandLineArgs(), "/srv-form") > 0) BeginInvoke((MethodInvoker)OpenServerForm);   // essais
+            };
             MinimumSize = new Size(430, 500);
-            FormClosing += delegate { SaveSettings(); Disconnect(); };
+            FormClosing += OnClosing;
             ResizeEnd += delegate { SaveSettings(); };
+
+            tray = new NotifyIcon();
+            tray.Icon = Icon;
+            ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Items.Add(L.T("Ouvrir ScreenLink", "Open ScreenLink"), null, delegate { ShowFromTray(); });
+            menu.Items.Add(L.T("Accès depuis le téléphone…", "Phone access…"), null, delegate { ShowFromTray(); OpenServerForm(); });
+            menu.Items.Add(L.T("Rechercher une mise à jour", "Check for updates"), null, delegate { ShowFromTray(); UpdateClicked(); });
+            menu.Items.Add(L.T("Quitter", "Quit"), null, delegate { Quit(); });
+            tray.ContextMenuStrip = menu;
+            tray.DoubleClick += delegate { ShowFromTray(); };
+            Server.Changed += delegate { try { if (IsHandleCreated) BeginInvoke((MethodInvoker)UpdateServerUi); } catch { } };
+            if (st.ServerOn) Server.Start();
+            if (startHidden && !(Server.Running && st.Tray)) startHidden = false;    // sinon l'application serait invisible et inutile
+            UpdateServerUi();
+            CheckQuietly();
+        }
+
+        // ------------------------------------------------------------------ mise à jour
+
+        /// <summary>Au démarrage puis une fois par jour : le bouton signale la nouvelle version, rien n'est installé sans le demander.</summary>
+        void CheckQuietly()
+        {
+            untilCheck = 24 * 3600;
+            Thread t = new Thread(delegate()
+            {
+                Updater.Clean(Application.ExecutablePath);
+                try { found = Updater.Look(Version); }
+                catch (Exception e) { Log.W("Recherche de mise à jour : " + e.Message); }
+            }) { IsBackground = true };
+            t.Start();
+        }
+
+        void ShowUpdate()
+        {
+            if (btnUpdate == null) return;
+            Updater.Found f = found;
+            string text = updating ? L.T("Mise à jour…", "Updating…") : f != null ? "⬆ " + L.T("Installer la ", "Install ") + f.Version : "⬆ " + L.T("Mise à jour", "Update");
+            Color back = f != null ? Color.FromArgb(210, 120, 20) : Color.FromArgb(70, 80, 100);
+            if (btnUpdate.Text != text) btnUpdate.Text = text;
+            if (btnUpdate.BackColor != back) btnUpdate.BackColor = back;
+            btnUpdate.Enabled = !updating;
+        }
+
+        /// <summary>Bouton « Mise à jour » : recherche, demande, installe puis relance.</summary>
+        void UpdateClicked()
+        {
+            if (updating) return;
+            updating = true;
+            ShowUpdate();
+            Thread t = new Thread(delegate()
+            {
+                Updater.Found f = null;
+                string error = null;
+                try { f = Updater.Look(Version); }
+                catch (Exception e) { error = e.Message; }
+                try { BeginInvoke((MethodInvoker)delegate { Offer(f, error); }); } catch { }
+            }) { IsBackground = true };
+            t.Start();
+        }
+
+        void Offer(Updater.Found f, string error)
+        {
+            if (error != null) { UpdateEnded(error, MessageBoxIcon.Warning); return; }
+            found = f;
+            if (f == null) { UpdateEnded(L.T("ScreenLink est à jour (version " + Version + ").", "ScreenLink is up to date (version " + Version + ")."), MessageBoxIcon.Information); return; }
+            string q = L.T("La version " + f.Version + " est disponible (vous avez la " + Version + ").\n\nL'installer maintenant ? ScreenLink redémarre tout seul.",
+                           "Version " + f.Version + " is available (you have " + Version + ").\n\nInstall it now? ScreenLink restarts by itself.")
+                     + (link != null || Server.Current != null ? L.T("\nLa connexion en cours sera coupée quelques secondes.", "\nThe current connection will drop for a few seconds.") : "")
+                     + L.T("\n\nSur le téléphone, l'application a son propre bouton « Mise à jour ».", "\n\nThe phone application has its own “Update” button.");
+            if (MessageBox.Show(this, q, "ScreenLink", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) { updating = false; ShowUpdate(); return; }
+            Thread t = new Thread(delegate()
+            {
+                string failed = null;
+                try { Updater.Install(f, Version, Application.ExecutablePath); }
+                catch (Exception e) { failed = e.Message; Log.W("Mise à jour : " + e); }
+                try { BeginInvoke((MethodInvoker)delegate { if (failed == null) Relaunch(); else UpdateEnded(failed, MessageBoxIcon.Warning); }); } catch { }
+            }) { IsBackground = true };
+            t.Start();
+        }
+
+        void UpdateEnded(string message, MessageBoxIcon icon)
+        {
+            updating = false;
+            ShowUpdate();
+            MessageBox.Show(this, message, "ScreenLink", MessageBoxButtons.OK, icon);
+        }
+
+        /// <summary>Ouvre la version installée, qui attend la fermeture de celle-ci, puis quitte.</summary>
+        void Relaunch()
+        {
+            List<string> a = Environment.GetCommandLineArgs().Skip(1).Where(x => x != "/restart" && x != "/tray" && x != "/connect").ToList();
+            a.Add("/restart");
+            if (link != null) a.Add("/connect");
+            if (!Visible) a.Add("/tray");
+            SaveSettings();
+            try
+            {
+                Process.Start(new ProcessStartInfo(Application.ExecutablePath, string.Join(" ", a.Select(x => "\"" + x + "\"").ToArray())) { UseShellExecute = false });
+            }
+            catch (Exception e)
+            {
+                Log.W("Relance : " + e.Message);
+                UpdateEnded(L.T("La nouvelle version est installée : fermez puis rouvrez ScreenLink.", "The new version is installed: close and reopen ScreenLink."), MessageBoxIcon.Information);
+                return;
+            }
+            Server.Renew();                       // sans « au revoir » : le téléphone se reconnecte à la nouvelle
+            BeginInvoke((MethodInvoker)Quit);
+        }
+
+        // ------------------------------------------------------------------ accès depuis le téléphone
+
+        protected override void SetVisibleCore(bool value)
+        {
+            if (startHidden)
+            {
+                startHidden = false;
+                if (!IsHandleCreated) CreateHandle();
+                value = false;
+                BeginInvoke((MethodInvoker)UpdateServerUi);
+            }
+            base.SetVisibleCore(value);
+        }
+
+        void OnClosing(object sender, FormClosingEventArgs e)
+        {
+            SaveSettings();
+            if (!quitting && e.CloseReason == CloseReason.UserClosing && st.Tray && Server.Running)
+            {
+                e.Cancel = true;
+                Disconnect();
+                wantLink = false;
+                Hide();
+                if (!trayHintShown)
+                {
+                    trayHintShown = true;
+                    tray.ShowBalloonTip(4000, "ScreenLink", L.T("ScreenLink reste actif ici pour le téléphone. Clic droit sur l'icône pour quitter.",
+                                                           "ScreenLink stays here for the phone. Right-click the icon to quit."), ToolTipIcon.Info);
+                }
+                return;
+            }
+            Disconnect();
+            Server.Stop();
+            tray.Visible = false;
+            tray.Dispose();
+            if (!quitting) { quitting = true; Application.ExitThread(); }
+        }
+
+        public void Quit()
+        {
+            if (quitting) return;
+            quitting = true;
+            SaveSettings();
+            Disconnect();
+            Server.Stop();
+            tray.Visible = false;
+            tray.Dispose();
+            Application.ExitThread();
+        }
+
+        public void ShowFromTray()
+        {
+            if (quitting) return;
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+            UpdateServerUi();
+        }
+
+        void OpenServerForm()
+        {
+            if (serverForm != null && !serverForm.IsDisposed) { serverForm.Activate(); return; }
+            serverForm = new ServerForm(st, Server, UpdateServerUi, RestartElevated);
+            serverForm.ShowDialog(this);
+            serverForm.Dispose();
+            serverForm = null;
+            UpdateServerUi();
+        }
+
+        void RestartElevated()
+        {
+            try
+            {
+                SaveSettings();
+                ProcessStartInfo psi = new ProcessStartInfo(Application.ExecutablePath, "/restart");
+                psi.Verb = "runas";
+                psi.UseShellExecute = true;
+                Process.Start(psi);                   // la nouvelle instance attend que celle-ci se ferme
+                Server.Renew();                       // sans « au revoir » : le téléphone se reconnecte à la nouvelle
+                if (serverForm != null) serverForm.Close();
+                BeginInvoke((MethodInvoker)Quit);
+            }
+            catch (System.ComponentModel.Win32Exception) { }          // demande refusée
+        }
+
+        void UpdateServerUi()
+        {
+            if (btnServer == null || tray == null || quitting) return;
+            PcSession s = Server.Current;
+            string who = s == null ? "" : (s.Name.Length > 0 ? s.Name : s.Address);
+            string state;
+            Color color;
+            if (!Server.Running) { state = st.ServerOn ? L.T("erreur", "error") : L.T("désactivé", "off"); color = st.ServerOn ? Color.FromArgb(200, 30, 30) : Color.FromArgb(70, 80, 100); }
+            else if (s != null) { state = L.T("commandé par ", "controlled by ") + who; color = Color.FromArgb(30, 130, 60); }
+            else { state = L.T("activé, en attente", "on, waiting"); color = Color.FromArgb(30, 90, 170); }
+            btnServer.Text = "📱 " + L.T("Commander ce PC depuis le téléphone", "Control this PC from the phone") + " — " + state;
+            btnServer.BackColor = color;
+            tray.Visible = Server.Running || !Visible;
+            string tip = "ScreenLink — " + state;
+            tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+            if (who != lastClient && (s == null || s.Name.Length > 0))       // on attend le nom du téléphone
+            {
+                if (tray.Visible)
+                    tray.ShowBalloonTip(3000, "ScreenLink", who.Length > 0 ? L.T("Ce PC est commandé par ", "This PC is controlled by ") + who
+                                                                          : L.T("Le téléphone est déconnecté", "The phone disconnected"), ToolTipIcon.Info);
+                lastClient = who;
+            }
         }
 
         // ------------------------------------------------------------------ interface
@@ -117,7 +373,7 @@ namespace ScreenLinkPC
             tbHost = new TextBox { Width = 110, Text = st.Host, Margin = new Padding(2, 4, 2, 0) };
             tbHost.Enabled = cbMode.SelectedIndex == 0;
             tbPin = new TextBox { Width = 60, Text = st.Pin, MaxLength = 6, Margin = new Padding(2, 4, 2, 0) };
-            btnConnect = Btn(L.T("Connecter", "Connect"), 90, delegate { if (link != null || connecting) { wantLink = false; Disconnect(); } else { wantLink = true; Connect(); } });
+            btnConnect = Btn(L.T("Connecter", "Connect"), 90, delegate { ToggleConnect(); });
             btnConnect.FlatStyle = FlatStyle.Flat; btnConnect.FlatAppearance.BorderSize = 0; btnConnect.ForeColor = Color.White;
             btnConnect.Font = new Font(btnConnect.Font, FontStyle.Bold);
             chkAuto = new CheckBox { Text = "Auto", Checked = st.Auto, AutoSize = true, Margin = new Padding(4, 6, 2, 0) };
@@ -141,6 +397,8 @@ namespace ScreenLinkPC
             chkMute.CheckedChanged += delegate { if (aout != null) aout.Muted = chkMute.Checked; };
             chkMuteTel = new CheckBox { Text = "Mute tel", Checked = st.MuteTel, AutoSize = true, Margin = new Padding(4, 6, 2, 0) };
             chkNoNotif = new CheckBox { Text = L.T("Pas de notif", "No notif"), Checked = st.NoNotif, AutoSize = true, Margin = new Padding(4, 6, 2, 0) };
+            chkNoSleep = new CheckBox { Text = L.T("Pas de veille", "No sleep"), Checked = st.NoSleep, AutoSize = true, Margin = new Padding(4, 6, 2, 0) };
+            new ToolTip().SetToolTip(chkNoSleep, L.T("L'écran du téléphone reste allumé tant que le PC est connecté", "The phone screen stays on while the PC is connected"));
             cbDev = Combo(170);
             cbDev.Items.Add(L.T("Sortie son par défaut", "Default audio output"));
             foreach (string d in AudioOut.Devices()) cbDev.Items.Add(d);
@@ -148,9 +406,9 @@ namespace ScreenLinkPC
             chkFinger = new CheckBox { Text = L.T("Montrer le doigt", "Show finger"), Checked = st.ShowFinger, AutoSize = true, Margin = new Padding(8, 6, 2, 0) };
             chkFinger.CheckedChanged += delegate { view.ShowFinger = chkFinger.Checked; };
             view.ShowFinger = st.ShowFinger;
-            r2.Controls.AddRange(new Control[] { Lab(L.T("Taille max", "Max size")), cbSize, Lab("fps"), cbFps, Lab("Mbit/s"), cbRate, chkAudio, chkMute, chkMuteTel, chkNoNotif, cbDev, chkFinger });
+            r2.Controls.AddRange(new Control[] { Lab(L.T("Taille max", "Max size")), cbSize, Lab("fps"), cbFps, Lab("Mbit/s"), cbRate, chkAudio, chkMute, chkMuteTel, chkNoNotif, chkNoSleep, cbDev, chkFinger });
             EventHandler apply = delegate { ApplySettings(); };
-            cbSize.SelectedIndexChanged += apply; cbFps.SelectedIndexChanged += apply; cbRate.SelectedIndexChanged += apply; chkAudio.CheckedChanged += apply; chkMuteTel.CheckedChanged += apply; chkNoNotif.CheckedChanged += apply;
+            cbSize.SelectedIndexChanged += apply; cbFps.SelectedIndexChanged += apply; cbRate.SelectedIndexChanged += apply; chkAudio.CheckedChanged += apply; chkMuteTel.CheckedChanged += apply; chkNoNotif.CheckedChanged += apply; chkNoSleep.CheckedChanged += apply;
 
             r3.Controls.AddRange(new Control[] {
                 Btn("◀ " + L.T("Retour", "Back"), 80, delegate { K(Link.KEY_BACK); }),
@@ -165,20 +423,94 @@ namespace ScreenLinkPC
                 Btn("PNG", 44, delegate { SavePng(); }),
                 Btn(L.T("Barre : F10", "Bars: F10"), 88, delegate { ToggleBars(); })
             });
+            btnUpdate = Btn("", 112, delegate { UpdateClicked(); });
+            btnUpdate.FlatStyle = FlatStyle.Flat; btnUpdate.FlatAppearance.BorderSize = 0; btnUpdate.ForeColor = Color.White;
+            btnUpdate.UseVisualStyleBackColor = false;
+            r3.Controls.Add(btnUpdate);
+            ShowUpdate();
+            FlowLayoutPanel r0 = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(2, 2, 2, 0) };
+            btnServer = Btn("", 420, delegate { OpenServerForm(); });
+            btnServer.FlatStyle = FlatStyle.Flat; btnServer.FlatAppearance.BorderSize = 0; btnServer.ForeColor = Color.White;
+            btnServer.UseVisualStyleBackColor = false;
+            r0.Controls.Add(btnServer);
             top.Dock = DockStyle.Top; top.AutoSize = true; top.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            top.Controls.Add(r3); top.Controls.Add(r2); top.Controls.Add(r1);
+            top.Controls.Add(r3); top.Controls.Add(r2); top.Controls.Add(r1); top.Controls.Add(r0);
         }
 
         void K(int k) { if (link != null) link.Key(k); }
 
         void ToggleBars()
         {
-            bool show = !top.Visible;
+            bool show = barsHidden;
+            barsHidden = !show;
             int vh = Math.Max(200, ClientSize.Height - Chrome());
             top.Visible = show; strip.Visible = show;
-            if (!show) Text = "ScreenLink V1.3 @F5PBG 2026";
+            if (!show) Text = Title;
+            else FixRows();
             PerformLayout();
             FitWindow(vh, false);
+            SaveSettings();
+            UpdateCover();
+            if (show) SetStatus(lbl.Text);
+        }
+
+        void ToggleConnect()
+        {
+            if (link != null || connecting) { wantLink = false; Disconnect(); }
+            else { wantLink = true; Connect(); }
+        }
+
+        /// <summary>Clic droit sur l'écran du téléphone.</summary>
+        void ShowViewMenu(Point at)
+        {
+            if (viewMenu != null) viewMenu.Dispose();
+            viewMenu = new ContextMenuStrip();
+            ToolStripMenuItem bars = new ToolStripMenuItem(barsHidden ? L.T("Afficher les commandes", "Show the controls")
+                                                                      : L.T("Masquer les commandes", "Hide the controls"), null, delegate { ToggleBars(); });
+            bars.ShortcutKeyDisplayString = "F10";
+            viewMenu.Items.Add(bars);
+            viewMenu.Items.Add(link != null ? L.T("Déconnecter", "Disconnect") : connecting ? L.T("Annuler la connexion", "Cancel connecting")
+                                            : L.T("Connecter", "Connect"), null, delegate { ToggleConnect(); });
+            Updater.Found f = found;
+            viewMenu.Items.Add(f != null ? L.T("Installer la version " + f.Version + "…", "Install version " + f.Version + "…") : L.T("Rechercher une mise à jour", "Check for updates"),
+                               null, delegate { UpdateClicked(); }).Enabled = !updating;
+            viewMenu.Items.Add(new ToolStripSeparator());
+            MenuKey("◀ " + L.T("Retour", "Back"), Link.KEY_BACK);
+            MenuKey("● " + L.T("Accueil", "Home"), Link.KEY_HOME);
+            MenuKey("■ " + L.T("Applications récentes", "Recent apps"), Link.KEY_RECENTS);
+            MenuKey(L.T("Réveiller le téléphone", "Wake the phone"), Link.KEY_WAKE);
+            viewMenu.Show(view, at);
+        }
+
+        void MenuKey(string text, int k)
+        {
+            ToolStripItem i = viewMenu.Items.Add(text, null, delegate { K(k); });
+            i.Enabled = link != null;
+        }
+
+        /// <summary>Jamais la dernière image quand la liaison est coupée : un écran neutre la remplace, et annonce la veille.</summary>
+        void UpdateCover()
+        {
+            if (InvokeRequired) { try { BeginInvoke((MethodInvoker)delegate { UpdateCover(); }); } catch { } return; }
+            string title = null, hint = "";
+            if (link == null)
+            {
+                title = lost ? L.T("Liaison interrompue", "Connection lost") : L.T("Absence de liaison", "No connection");
+                if (lbl.Text != L.T("Non connecté", "Not connected")) hint = lbl.Text ?? "";
+            }
+            else if (stale)
+            {
+                title = L.T("Liaison interrompue", "Connection lost");
+                hint = L.T("Le téléphone ne répond plus (Wi-Fi ?)", "The phone is no longer answering (Wi-Fi?)");
+            }
+            else if (asleep)
+            {
+                title = L.T("Téléphone en veille", "Phone asleep");
+                hint = L.T("Cliquez pour le réveiller", "Click to wake it");
+            }
+            if (barsHidden && title != null) hint += (hint.Length > 0 ? "\n\n" : "") + L.T("Clic droit : menu", "Right-click: menu");
+            view.Asleep = link != null && !stale && asleep;
+            view.SetCover(title, hint);
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
@@ -208,12 +540,17 @@ namespace ScreenLinkPC
         {
             int cw = ClientSize.Width;
             if (cw <= 0) return;
+            int total = 0;
             foreach (Control c in top.Controls)
             {
                 int h = c.GetPreferredSize(new Size(cw, 0)).Height;
                 if (c.AutoSize) c.AutoSize = false;
                 if (c.Height != h) c.Height = h;
+                total += h;
             }
+            // le panneau lui-même ne suit pas toujours : sans cela la dernière rangée passe sous l'image
+            if (top.AutoSize) top.AutoSize = false;
+            if (top.Height != total) top.Height = total;
         }
 
         protected override void OnResize(EventArgs e)
@@ -313,8 +650,9 @@ namespace ScreenLinkPC
         {
             if (InvokeRequired) { try { BeginInvoke((MethodInvoker)delegate { SetStatus(s); }); } catch { } return; }
             lbl.Text = s;
+            if (link == null) UpdateCover();
             if (!top.Visible) return;
-            Text = "ScreenLink V1.3 @F5PBG 2026 — " + s;
+            Text = Title + " — " + s;
         }
 
         void SaveSettings()
@@ -326,8 +664,9 @@ namespace ScreenLinkPC
             st.Fps = new int[] { 24, 30, 60 }[cbFps.SelectedIndex];
             st.Kbps = new int[] { 2000, 4000, 8000, 12000, 20000, 30000 }[cbRate.SelectedIndex];
             st.Audio = chkAudio.Checked; st.ShowFinger = chkFinger.Checked; st.MuteTel = chkMuteTel.Checked; st.NoNotif = chkNoNotif.Checked; if (chkAuto != null) st.Auto = chkAuto.Checked;
+            st.NoSleep = chkNoSleep.Checked; st.BarsHidden = barsHidden;
             st.AudioDev = cbDev.SelectedIndex - 1;
-            if (WindowState == FormWindowState.Normal && !loading && top.Visible) { st.X = Left; st.Y = Top; st.W = Width; st.H = Height; }
+            if (WindowState == FormWindowState.Normal && !loading && shownOnce) { st.X = Left; st.Y = Top; st.W = Width; st.H = Height; }
             st.Save();
         }
 
@@ -427,6 +766,11 @@ namespace ScreenLinkPC
         /// <summary>Toutes les secondes : si la connexion est perdue et que « Auto » est cochée, nouvel essai toutes les 15 s.</summary>
         void RetryTick()
         {
+            if (--untilCheck <= 0) CheckQuietly();
+            ShowUpdate();
+            Link l = link;
+            bool quiet = l != null && knowsAwake && l.SilenceMs > 4500;
+            if (quiet != stale) { stale = quiet; UpdateCover(); }
             if (!chkAuto.Checked || !wantLink || link != null || connecting) { retryIn = RETRY_S; return; }
             if (--retryIn <= 0) { retryIn = RETRY_S; Connect(); return; }
             SetStatus((lastFail.Length > 0 ? lastFail + " — " : "") + L.T("reconnexion auto dans ", "auto reconnect in ") + retryIn + " s");
@@ -442,12 +786,14 @@ namespace ScreenLinkPC
             l.Info = OnInfo;
             l.Closed = delegate(string why)
             {
-                try { BeginInvoke((MethodInvoker)delegate { if (link == l) { Disconnect(); lastFail = why ?? L.T("Connexion perdue", "Connection lost"); SetStatus(lastFail); } }); } catch { }
+                try { BeginInvoke((MethodInvoker)delegate { if (link == l) { Disconnect(); lost = true; lastFail = why ?? L.T("Connexion perdue", "Connection lost"); SetStatus(lastFail); } }); } catch { }
             };
             StartDecoder();
+            lost = stale = asleep = knowsAwake = false;
             link = l;
             l.Start();
             connecting = false;
+            UpdateCover();
             UpdateConnectUi();
             try { BeginInvoke((MethodInvoker)delegate { view.Focus(); }); } catch { }
             SetStatus(L.T("Connecté — en attente de l'image…", "Connected — waiting for video…"));
@@ -460,6 +806,8 @@ namespace ScreenLinkPC
             link = null;
             if (l != null) l.Close(null);
             StopDecoder();
+            view.Clear();
+            lost = stale = asleep = knowsAwake = false;
             if (aout != null) { aout.Dispose(); aout = null; }
             UpdateConnectUi();
             retryIn = RETRY_S;
@@ -477,7 +825,16 @@ namespace ScreenLinkPC
                 else if (k == "input") inputOk = v == "1";
                 else if (k == "dnd") dndOk = v == "1";
                 else if (k == "error") SetStatus(L.T("Erreur côté téléphone : ", "Phone error: ") + v);
+                else if (k == "awake")
+                {
+                    bool off = v == "0";
+                    if (asleep && !off) { Link l = link; if (l != null) l.RequestKeyFrame(); }
+                    asleep = off;
+                    knowsAwake = true;
+                    UpdateCover();
+                }
             }
+            if (t.StartsWith("awake=") && t.IndexOf('\n') == t.Length - 1) return;      // simple réponse à un ping
             if (!inputOk) extra = L.T("  ⚠ commande non activée sur le téléphone", "  ⚠ control not enabled on the phone"); else extra = "";
             if (!dndOk) extra += L.T("  ⚠ « Ne pas déranger » non autorisé sur le téléphone", "  ⚠ “Do not disturb” not allowed on the phone");
             ShowRunning();
@@ -607,11 +964,54 @@ namespace ScreenLinkPC
     static class Program
     {
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            // une seule instance par emplacement de l'exe (deux copies à part restent possibles)
+            string key = "ScreenLinkPC-" + Application.ExecutablePath.ToLowerInvariant().GetHashCode().ToString("X8");
+            // droits complets pour l'utilisateur : sans eux, une copie lancée normalement plante
+            // en ouvrant les objets créés par la copie relancée en administrateur
+            // (et pour les administrateurs : la demande d'autorisation peut être validée avec un autre compte)
+            SecurityIdentifier me = WindowsIdentity.GetCurrent().User;
+            SecurityIdentifier admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            MutexSecurity oneRights = new MutexSecurity();
+            EventWaitHandleSecurity showRights = new EventWaitHandleSecurity();
+            foreach (SecurityIdentifier who in new SecurityIdentifier[] { me, admins })
+            {
+                oneRights.AddAccessRule(new MutexAccessRule(who, MutexRights.FullControl, AccessControlType.Allow));
+                showRights.AddAccessRule(new EventWaitHandleAccessRule(who, EventWaitHandleRights.FullControl, AccessControlType.Allow));
+            }
+            bool created, showNew;
+            Mutex one;
+            EventWaitHandle show;
+            try
+            {
+                one = new Mutex(true, key, out created, oneRights);
+                if (!created && Array.IndexOf(args, "/restart") >= 0)
+                {
+                    try { created = one.WaitOne(8000); } catch (AbandonedMutexException) { created = true; }
+                }
+                show = new EventWaitHandle(false, EventResetMode.AutoReset, key + "-show", out showNew, showRights);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                MessageBox.Show(L.T("ScreenLink est déjà ouvert avec un autre compte Windows.",
+                                    "ScreenLink is already open under another Windows account."), "ScreenLink");
+                return;
+            }
+            if (!created) { show.Set(); return; }          // déjà ouverte : on la montre
+
+            int depot = Array.IndexOf(args, "/depot");                 // essais : faux dépôt de mises à jour, sur ce PC seulement
+            if (depot >= 0 && depot + 1 < args.Length) Updater.Server = args[depot + 1];
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            MainForm form = new MainForm(Array.IndexOf(args, "/tray") >= 0, args);
+            RegisteredWaitHandle wait = ThreadPool.RegisterWaitForSingleObject(show, delegate
+            {
+                try { if (form.IsHandleCreated) form.BeginInvoke((MethodInvoker)form.ShowFromTray); } catch { }
+            }, null, -1, false);
+            Application.Run(form);
+            wait.Unregister(null);
+            GC.KeepAlive(one);
         }
     }
 }

@@ -1,3 +1,5 @@
 <resources>
     <string name="access_desc">ScreenLink : permet de commander ce téléphone avec la souris et le clavier du PC (touchers, glissements, boutons Retour/Accueil, saisie de texte). Control this phone from the PC mouse and keyboard.</string>
+    <string name="shortcut_pc">Control the PC</string>
+    <string name="shortcut_pc_long">Control the PC from this phone</string>
 </resources>

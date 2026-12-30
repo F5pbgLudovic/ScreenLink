@@ -17,10 +17,14 @@ namespace ScreenLinkPC
         public bool Bt709 = true;
         bool down;
         PointF fingerPos;
+        string coverTitle, coverHint;                      // écran neutre à la place de l'image
+        public bool Asleep;                                // téléphone en veille : un clic le réveille
 
         public Action<int, float, float> Touch;            // 0 appui, 1 déplacement, 2 relâchement
         public Action<float, float, int, int, bool> Wheel;
         public Action<int> Key;
+        public Action WakeRequest;
+        public Action<Point> MenuRequest;                  // clic droit
 
         public VideoView()
         {
@@ -35,6 +39,28 @@ namespace ScreenLinkPC
             float s = Math.Min(ClientSize.Width / (float)VW, ClientSize.Height / (float)VH);
             int w = (int)(VW * s), h = (int)(VH * s);
             return new Rectangle((ClientSize.Width - w) / 2, (ClientSize.Height - h) / 2, w, h);
+        }
+
+        /// <summary>Écran neutre avec ce titre à la place de l'image ; titre null : l'image revient.</summary>
+        public void SetCover(string title, string hint)
+        {
+            if (title == coverTitle && hint == coverHint) return;
+            coverTitle = title;
+            coverHint = hint;
+            if (title != null) down = false;
+            Invalidate();
+        }
+
+        /// <summary>Liaison fermée : la dernière image n'est pas conservée.</summary>
+        public void Clear()
+        {
+            lock (lk)
+            {
+                if (bmp != null) { bmp.Dispose(); bmp = null; }
+                if (back != null) { back.Dispose(); back = null; }
+            }
+            down = false;
+            Invalidate();
         }
 
         public void Reset(int w, int h)
@@ -100,6 +126,7 @@ namespace ScreenLinkPC
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
+            if (coverTitle != null) { PaintCover(g); return; }
             g.Clear(Color.Black);
             lock (lk)
             {
@@ -120,6 +147,23 @@ namespace ScreenLinkPC
             }
         }
 
+        void PaintCover(Graphics g)
+        {
+            g.Clear(Color.FromArgb(16, 20, 28));
+            using (Font big = new Font("Segoe UI", 15f, FontStyle.Bold))
+            using (Font small = new Font("Segoe UI", 9.5f))
+            using (StringFormat mid = new StringFormat { Alignment = StringAlignment.Center })
+            using (Brush grey = new SolidBrush(Color.FromArgb(165, 178, 200)))
+            {
+                float w = Math.Max(10, ClientSize.Width - 30);
+                float th = g.MeasureString(coverTitle, big, (int)w, mid).Height;
+                float hh = string.IsNullOrEmpty(coverHint) ? 0 : g.MeasureString(coverHint, small, (int)w, mid).Height;
+                float gap = hh > 0 ? 14 : 0, y = Math.Max(10, (ClientSize.Height - th - gap - hh) / 2);
+                g.DrawString(coverTitle, big, Brushes.White, new RectangleF(15, y, w, th + 2), mid);
+                if (hh > 0) g.DrawString(coverHint, small, grey, new RectangleF(15, y + th + gap, w, hh + 2), mid);
+            }
+        }
+
         bool Norm(Point p, bool clamp, out float x, out float y)
         {
             Rectangle d = Dest();
@@ -133,7 +177,8 @@ namespace ScreenLinkPC
         protected override void OnMouseDown(MouseEventArgs e)
         {
             Focus();
-            if (VW == 0) return;
+            if (e.Button == MouseButtons.Left && Asleep) { if (WakeRequest != null) WakeRequest(); return; }
+            if (VW == 0 || coverTitle != null) return;
             if (e.Button == MouseButtons.Left)
             {
                 float x, y;
@@ -156,6 +201,8 @@ namespace ScreenLinkPC
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
+            // le menu reste disponible sans image : c'est par lui que les commandes masquées reviennent
+            if (e.Button == MouseButtons.Right) { if (MenuRequest != null) MenuRequest(e.Location); return; }
             if (VW == 0) return;
             if (e.Button == MouseButtons.Left && down)
             {
@@ -165,7 +212,6 @@ namespace ScreenLinkPC
                 if (Touch != null) Touch(2, x, y);
                 Invalidate();
             }
-            else if (e.Button == MouseButtons.Right) { if (Key != null) Key(Link.KEY_BACK); }
             else if (e.Button == MouseButtons.Middle) { if (Key != null) Key(Link.KEY_HOME); }
             else if (e.Button == MouseButtons.XButton1) { if (Key != null) Key(Link.KEY_BACK); }
             else if (e.Button == MouseButtons.XButton2) { if (Key != null) Key(Link.KEY_RECENTS); }
@@ -173,7 +219,7 @@ namespace ScreenLinkPC
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
-            if (VW == 0) return;
+            if (VW == 0 || coverTitle != null) return;
             float x, y;
             Norm(e.Location, true, out x, out y);
             int n = e.Delta / 120;

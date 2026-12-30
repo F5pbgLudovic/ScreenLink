@@ -10,7 +10,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.PowerManager;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
@@ -178,19 +177,9 @@ public class InputService extends AccessibilityService {
                         code == KEY_VOLUP ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI);
                 break;
             }
-            case KEY_WAKE: wake(); break;
             case KEY_ENTER: enter(); break;
             case KEY_BACKSPACE: backspace(); break;
         }
-    }
-
-    @SuppressWarnings("deprecation")
-    private void wake() {
-        try {
-            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            PowerManager.WakeLock w = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, "ScreenLink:wake");
-            w.acquire(3000);
-        } catch (Exception e) { /* ignoré */ }
     }
 
     private AccessibilityNodeInfo focused() {

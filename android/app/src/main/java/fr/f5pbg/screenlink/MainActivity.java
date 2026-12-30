@@ -2,8 +2,10 @@ package fr.f5pbg.screenlink;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.media.projection.MediaProjectionConfig;
@@ -19,6 +21,7 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -33,7 +36,9 @@ public class MainActivity extends Activity {
     private String ver() { try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (Exception e) { return "1.0"; } }
     private static final int REQ_PROJ = 1, REQ_PERM = 2;
     private TextView tvStatus, tvIp, tvPin, tvAccess, tvHelp;
-    private Button btnStart, btnAccess, btnPin, btnDnd;
+    private Button btnStart, btnAccess, btnPin, btnDnd, btnUpdate;
+    private ColorStateList updateText;
+    private boolean searching, offered;
     private final Handler h = new Handler(Looper.getMainLooper());
     private boolean wantStart;
 
@@ -54,7 +59,7 @@ public class MainActivity extends Activity {
         title.setTextSize(22); title.setTypeface(Typeface.DEFAULT_BOLD); title.setTextColor(Color.WHITE);
         ll.addView(title);
         TextView sub = new TextView(this);
-        sub.setText(T("Voir et commander ce téléphone depuis le PC (Wi-Fi ou USB)", "View and control this phone from the PC (Wi-Fi or USB)"));
+        sub.setText(T("Le téléphone sur le PC, et le PC sur le téléphone (Wi-Fi ou USB)", "Phone on the PC, and PC on the phone (Wi-Fi or USB)"));
         sub.setTextColor(Color.rgb(160, 175, 200)); sub.setPadding(0, 0, 0, pad);
         ll.addView(sub);
 
@@ -86,6 +91,20 @@ public class MainActivity extends Activity {
         btnStart = button(ll, "");
         btnStart.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { toggle(); } });
 
+        // l'autre sens : voir et commander le PC
+        Button btnPc = button(ll, T("🖥  Commander le PC depuis ce téléphone", "🖥  Control the PC from this phone"));
+        btnPc.setAllCaps(false);
+        btnPc.setTextSize(16);
+        btnPc.setTextColor(Color.WHITE);
+        android.graphics.drawable.GradientDrawable blue = new android.graphics.drawable.GradientDrawable();
+        blue.setColor(Color.rgb(37, 99, 235));
+        blue.setCornerRadius(8 * dn);
+        btnPc.setBackground(blue);
+        ((LinearLayout.LayoutParams) btnPc.getLayoutParams()).setMargins(0, (int) (6 * dn), 0, (int) (6 * dn));
+        btnPc.setOnClickListener(new View.OnClickListener() { public void onClick(View v) {
+            startActivity(new Intent(MainActivity.this, PcConnectActivity.class));
+        } });
+
         tvIp = text(ll, 16, Color.rgb(190, 205, 230));
         tvPin = text(ll, 30, Color.rgb(255, 214, 79));
         tvPin.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -103,6 +122,11 @@ public class MainActivity extends Activity {
             startActivity(new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS));
         } });
 
+        btnUpdate = button(ll, "");
+        btnUpdate.setAllCaps(false);
+        updateText = btnUpdate.getTextColors();
+        btnUpdate.setOnClickListener(new View.OnClickListener() { public void onClick(View v) { updateClicked(); } });
+
         tvHelp = text(ll, 14, Color.rgb(160, 175, 200));
         tvHelp.setPadding(0, pad, 0, 0);
         tvHelp.setText(T(
@@ -119,6 +143,56 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 99);
         handleIntent(getIntent());
+
+        Update.load(this, ver());
+        showUpdate();
+        if (Update.due(this)) Update.search(this, ver(), message -> { showUpdate(); offerOnce(); });
+        else offerOnce();
+    }
+
+    // ------------------------------------------------------------------ mise à jour
+
+    private void showUpdate() {
+        String v = Update.ready;
+        btnUpdate.setEnabled(!searching);
+        btnUpdate.setText(searching ? T("Recherche…", "Checking…")
+                : v != null ? T("⬆  Version " + v + " disponible : l'installer", "⬆  Version " + v + " available: install it") : T("⬆  Mise à jour", "⬆  Update"));
+        btnUpdate.setBackgroundTintList(v != null ? ColorStateList.valueOf(Color.rgb(210, 120, 20)) : null);
+        if (v != null) btnUpdate.setTextColor(Color.WHITE); else btnUpdate.setTextColor(updateText);
+    }
+
+    private void updateClicked() {
+        if (Update.ready != null) { offer(); return; }
+        searching = true;
+        showUpdate();
+        Update.search(this, ver(), message -> {
+            searching = false;
+            showUpdate();
+            if (isFinishing() || isDestroyed()) return;
+            if (Update.ready != null) offer(); else Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        });
+    }
+
+    /** Au lancement : annonce une seule fois, et jamais pendant un partage. */
+    private void offerOnce() {
+        if (offered || Update.ready == null || CaptureService.running || isFinishing() || isDestroyed()) return;
+        offered = true;
+        offer();
+    }
+
+    private void offer() {
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle(T("ScreenLink " + Update.ready + " est disponible", "ScreenLink " + Update.ready + " is available"))
+                .setMessage(T("Votre navigateur télécharge le fichier. Ouvrez-le ensuite : il remplace la version " + ver() + " et garde vos réglages.\n\n"
+                              + "Sur le PC, le programme a son propre bouton « Mise à jour ».",
+                              "Your browser downloads the file. Then open it: it replaces version " + ver() + " and keeps your settings.\n\n"
+                              + "The PC program has its own “Update” button."))
+                .setNegativeButton(T("Plus tard", "Later"), null)
+                .setPositiveButton(T("Télécharger", "Download"), (d, w) -> {
+                    try { startActivity(Update.download()); }
+                    catch (Exception e) { Toast.makeText(this, T("Aucun navigateur sur ce téléphone.", "No browser on this phone."), Toast.LENGTH_LONG).show(); }
+                })
+                .show();
     }
 
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); handleIntent(i); }

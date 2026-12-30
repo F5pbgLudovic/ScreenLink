@@ -6,3 +6,9 @@ android/app/build/
 android/local.properties
 release-notes*.md
 *.zip
+
+tests/telephone/local.properties
+tests/telephone/.gradle/
+tests/telephone/build/
+tests/telephone/app/build/
+REPRISE.md

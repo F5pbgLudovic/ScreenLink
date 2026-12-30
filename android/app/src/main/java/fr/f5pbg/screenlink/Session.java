@@ -116,6 +116,7 @@ final class Session implements Runnable {
             if (writer != null) { try { writer.join(1000); } catch (Exception e) { } }
             svc.setPhoneMute(false);
             svc.setNoNotif(false);
+            svc.setKeepScreen(false);
             svc.detach(this);
         }
     }
@@ -123,8 +124,16 @@ final class Session implements Runnable {
     private void sendInfo() {
         String t = "name=" + Build.MANUFACTURER + " " + Build.MODEL + "\n"
                 + "input=" + (InputService.inst != null ? 1 : 0) + "\n"
-                + "audio=" + (Build.VERSION.SDK_INT >= 29 ? 1 : 0) + "\n";
+                + "audio=" + (Build.VERSION.SDK_INT >= 29 ? 1 : 0) + "\n"
+                + "awake=" + (svc.awake() ? 1 : 0) + "\n";
         put(INFO, t.getBytes());
+    }
+
+    /** Écran du téléphone allumé ou éteint. */
+    void screenState(boolean awake) {
+        if (!authenticated) return;
+        put(INFO, ("awake=" + (awake ? 1 : 0) + "\n").getBytes());
+        if (awake) requestKey();
     }
 
     private void readLoop() throws IOException {
@@ -141,7 +150,10 @@ final class Session implements Runnable {
     private void handle(int type, ByteBuffer b) {
         InputService is = InputService.inst;
         switch (type) {
-            case C_PING: break;
+            case C_PING:
+                // réponse à chaque ping : le PC sait que la liaison tient même écran éteint et son coupé
+                put(INFO, ("awake=" + (svc.awake() ? 1 : 0) + "\n").getBytes());
+                break;
             case C_SETTINGS: {
                 maxSize = b.getShort() & 0xFFFF;
                 fps = b.get() & 0xFF;
@@ -151,6 +163,7 @@ final class Session implements Runnable {
                 boolean noNotif = b.hasRemaining() && b.get() != 0;
                 boolean dndOk = svc.setNoNotif(noNotif);
                 put(INFO, ("dnd=" + (!noNotif || dndOk ? 1 : 0) + "\n").getBytes());
+                svc.setKeepScreen(b.hasRemaining() && b.get() != 0);
                 if (maxSize < 160) maxSize = 160;
                 if (fps < 5) fps = 5; if (fps > 60) fps = 60;
                 if (kbps < 500) kbps = 500;
@@ -183,6 +196,7 @@ final class Session implements Runnable {
             }
             case C_KEY: {
                 int k = b.get() & 0xFF;
+                if (k == InputService.KEY_WAKE) { svc.wake(); break; }
                 if (is == null) { noInput(); break; }
                 is.key(k);
                 break;

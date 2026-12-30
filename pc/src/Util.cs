@@ -26,20 +26,33 @@ namespace ScreenLinkPC
         public bool ShowFinger = true;
         public bool MuteTel = false;
         public bool NoNotif = false;
+        public bool NoSleep = false;          // écran du téléphone gardé allumé pendant la connexion
+        public bool BarsHidden = false;       // commandes masquées : seul le téléphone est affiché
         public bool Auto = false;
         public int Port = 27183;
         public string AdbPath = "";
         public int X = -1, Y = -1, W = 0, H = 0;
+        // accès au PC depuis le téléphone
+        public bool ServerOn = false;
+        public string ServerPin = "";
+        public int ServerPort = 27184;
+        public bool ServerAudio = true;
+        public bool ServerUsb = false;
+        public bool Tray = false;
 
-        static string FilePath
+        /// <summary>Dossier des réglages et du journal (la variable SCREENLINK_DATA permet des essais à part).</summary>
+        public static string DataDir
         {
             get
             {
-                string d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScreenLinkPC");
+                string d = Environment.GetEnvironmentVariable("SCREENLINK_DATA");
+                if (string.IsNullOrEmpty(d)) d = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScreenLinkPC");
                 Directory.CreateDirectory(d);
-                return Path.Combine(d, "settings.ini");
+                return d;
             }
         }
+
+        static string FilePath { get { return Path.Combine(DataDir, "settings.ini"); } }
 
         public static Settings Load()
         {
@@ -66,12 +79,20 @@ namespace ScreenLinkPC
                         case "ShowFinger": s.ShowFinger = v == "1"; break;
                         case "MuteTel": s.MuteTel = v == "1"; break;
                         case "NoNotif": s.NoNotif = v == "1"; break;
+                        case "NoSleep": s.NoSleep = v == "1"; break;
+                        case "BarsHidden": s.BarsHidden = v == "1"; break;
                         case "Auto": s.Auto = v == "1"; break;
                         case "Port": if (int.TryParse(v, out n)) s.Port = n; break;
                         case "X": if (int.TryParse(v, out n)) s.X = n; break;
                         case "Y": if (int.TryParse(v, out n)) s.Y = n; break;
                         case "W": if (int.TryParse(v, out n)) s.W = n; break;
                         case "H": if (int.TryParse(v, out n)) s.H = n; break;
+                        case "ServerOn": s.ServerOn = v == "1"; break;
+                        case "ServerPin": s.ServerPin = v; break;
+                        case "ServerPort": if (int.TryParse(v, out n) && n > 0 && n < 65536) s.ServerPort = n; break;
+                        case "ServerAudio": s.ServerAudio = v == "1"; break;
+                        case "ServerUsb": s.ServerUsb = v == "1"; break;
+                        case "Tray": s.Tray = v == "1"; break;
                     }
                 }
             }
@@ -88,7 +109,10 @@ namespace ScreenLinkPC
                 l.Add("MaxSize=" + MaxSize); l.Add("Fps=" + Fps); l.Add("Kbps=" + Kbps);
                 l.Add("Audio=" + (Audio ? "1" : "0")); l.Add("AudioDev=" + AudioDev);
                 l.Add("ShowFinger=" + (ShowFinger ? "1" : "0")); l.Add("MuteTel=" + (MuteTel ? "1" : "0")); l.Add("NoNotif=" + (NoNotif ? "1" : "0")); l.Add("Auto=" + (Auto ? "1" : "0")); l.Add("Port=" + Port);
+                l.Add("NoSleep=" + (NoSleep ? "1" : "0")); l.Add("BarsHidden=" + (BarsHidden ? "1" : "0"));
                 l.Add("X=" + X); l.Add("Y=" + Y); l.Add("W=" + W); l.Add("H=" + H);
+                l.Add("ServerOn=" + (ServerOn ? "1" : "0")); l.Add("ServerPin=" + ServerPin); l.Add("ServerPort=" + ServerPort);
+                l.Add("ServerAudio=" + (ServerAudio ? "1" : "0")); l.Add("ServerUsb=" + (ServerUsb ? "1" : "0")); l.Add("Tray=" + (Tray ? "1" : "0"));
                 File.WriteAllLines(FilePath, l.ToArray(), new UTF8Encoding(false));
             }
             catch { }
@@ -101,6 +125,15 @@ namespace ScreenLinkPC
         {
             List<string> c = new List<string>();
             if (!string.IsNullOrEmpty(preferred)) c.Add(preferred);
+            // l'adb déjà lancé d'abord : un adb d'une autre version arrêterait son serveur (et les autres connexions)
+            try
+            {
+                foreach (Process p in Process.GetProcessesByName("adb"))
+                {
+                    try { c.Add(p.MainModule.FileName); } catch { }
+                }
+            }
+            catch { }
             c.Add(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "adb.exe"));
             string path = Environment.GetEnvironmentVariable("PATH") ?? "";
             foreach (string d in path.Split(';'))
@@ -140,9 +173,7 @@ namespace ScreenLinkPC
         {
             try
             {
-                string d = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScreenLinkPC");
-                System.IO.Directory.CreateDirectory(d);
-                string f = System.IO.Path.Combine(d, "log.txt");
+                string f = System.IO.Path.Combine(Settings.DataDir, "log.txt");
                 lock (lk)
                 {
                     if (System.IO.File.Exists(f) && new System.IO.FileInfo(f).Length > 200000) System.IO.File.Delete(f);

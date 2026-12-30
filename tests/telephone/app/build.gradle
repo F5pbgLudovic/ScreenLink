@@ -1,0 +1,38 @@
+// Essais de l'application du téléphone sur le PC (Android simulé par Robolectric), à partir des sources du projet.
+// Se lance par ..\telephone.ps1
+plugins { id 'com.android.application' }
+
+def src = "$rootDir/../../android/app/src/main"
+def work = project.findProperty('slWork') ?: "${System.getProperty('java.io.tmpdir')}/screenlink-telephone"
+def version = (file("$rootDir/../../android/app/build.gradle").text =~ /versionName '([^']+)'/)[0][1]
+
+android {
+    namespace 'fr.f5pbg.screenlink'
+    compileSdk 34
+    defaultConfig { applicationId 'fr.f5pbg.screenlink'; minSdk 26; targetSdk 34; versionName version }
+    sourceSets {
+        main {
+            manifest.srcFile "$src/AndroidManifest.xml"
+            java.srcDirs = ["$src/java"]
+            res.srcDirs = ["$src/res"]
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    testOptions {
+        unitTests {
+            includeAndroidResources = true
+            all {
+                systemProperty 'sl.exe', "$work/pc/ScreenLinkPC.exe"
+                systemProperty 'sl.data', "$work/data"
+                jvmArgs '-Dfile.encoding=UTF-8', '-Dsun.stdout.encoding=UTF-8'
+                testLogging { events 'passed', 'failed'; exceptionFormat 'full'; showStandardStreams true }
+                outputs.upToDateWhen { false }
+            }
+        }
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.13'
+}

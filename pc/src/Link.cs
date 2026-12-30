@@ -27,9 +27,13 @@ namespace ScreenLinkPC
         NetworkStream ns;
         readonly object sendLock = new object();
         volatile bool closed;
+        volatile int lastRx;                                   // dernière trame reçue du téléphone
         Thread reader, pinger;
 
         public bool IsOpen { get { return tcp != null && !closed; } }
+
+        /// <summary>Temps sans rien recevoir du téléphone, qui répond à chaque ping (toutes les 2 s).</summary>
+        public int SilenceMs { get { return unchecked(Environment.TickCount - lastRx); } }
 
         /// <summary>Retourne null si tout va bien, sinon le message d'erreur.</summary>
         public string Connect(string host, int port, string pin, Settings st)
@@ -73,6 +77,7 @@ namespace ScreenLinkPC
 
         public void Start()
         {
+            lastRx = Environment.TickCount;
             reader = new Thread(ReadLoop) { IsBackground = true, Name = "SL-read" };
             reader.Start();
             pinger = new Thread(PingLoop) { IsBackground = true, Name = "SL-ping" };
@@ -104,6 +109,7 @@ namespace ScreenLinkPC
                     int len = (h[1] << 24) | (h[2] << 16) | (h[3] << 8) | h[4];
                     if (len < 0 || len > (64 << 20)) throw new IOException("trame invalide");
                     byte[] p = ReadN(len);
+                    lastRx = Environment.TickCount;
                     switch (type)
                     {
                         case V_CONFIG:
@@ -177,13 +183,14 @@ namespace ScreenLinkPC
 
         public void SendSettings(Settings st)
         {
-            byte[] b = new byte[10];
+            byte[] b = new byte[11];
             b[0] = (byte)(st.MaxSize >> 8); b[1] = (byte)st.MaxSize;
             b[2] = (byte)st.Fps;
             PutI(b, 3, st.Kbps);
             b[7] = (byte)(st.Audio ? 1 : 0);
             b[8] = (byte)(st.MuteTel ? 1 : 0);
             b[9] = (byte)(st.NoNotif ? 1 : 0);
+            b[10] = (byte)(st.NoSleep ? 1 : 0);
             Send(C_SETTINGS, b);
         }
 

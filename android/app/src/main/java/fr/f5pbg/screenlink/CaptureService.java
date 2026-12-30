@@ -5,13 +5,16 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
+import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
@@ -42,6 +45,8 @@ public class CaptureService extends Service {
     private DisplayManager.DisplayListener dl;
     private int lastW, lastH;
     private PowerManager.WakeLock wl;
+    private PowerManager.WakeLock screenLock;        // « Pas de veille » demandé par le PC
+    private WifiManager.WifiLock wifiLock;           // sans lui le Wi-Fi peut s'endormir avec l'écran, et le PC ne peut plus réveiller
     private final Handler h = new Handler(Looper.getMainLooper());
 
     private int fails;
@@ -79,6 +84,46 @@ public class CaptureService extends Service {
             }
         } catch (Exception e) { }
     }
+
+    boolean awake() {
+        try { return ((PowerManager) getSystemService(POWER_SERVICE)).isInteractive(); }
+        catch (Exception e) { return true; }
+    }
+
+    /** Rallume l'écran (bouton « Réveil » ou clic sur l'image du PC) ; ne demande pas le service d'accessibilité. */
+    @SuppressWarnings("deprecation")
+    void wake() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            PowerManager.WakeLock w = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP
+                    | PowerManager.ON_AFTER_RELEASE, "ScreenLink:wake");
+            w.acquire(10000);
+        } catch (Exception e) { }
+    }
+
+    /** « Pas de veille » : écran gardé allumé (atténué) tant que le PC est connecté. */
+    @SuppressWarnings("deprecation")
+    synchronized void setKeepScreen(boolean keep) {
+        try {
+            if (keep && screenLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                screenLock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "ScreenLink:screen");
+                screenLock.setReferenceCounted(false);
+                screenLock.acquire();
+            } else if (!keep && screenLock != null) {
+                if (screenLock.isHeld()) screenLock.release();
+                screenLock = null;
+            }
+        } catch (Exception e) { }
+    }
+
+    /** Écran allumé ou éteint : le PC l'affiche tout de suite. */
+    private final BroadcastReceiver screenState = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            Session s = current;
+            if (s != null) s.screenState(Intent.ACTION_SCREEN_ON.equals(i.getAction()));
+        }
+    };
 
     static boolean dndAllowed(Context c) {
         try { return ((NotificationManager) c.getSystemService(NOTIFICATION_SERVICE)).isNotificationPolicyAccessGranted(); }
@@ -190,6 +235,15 @@ public class CaptureService extends Service {
         };
         dm.registerDisplayListener(dl, h);
 
+        IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_ON);
+        f.addAction(Intent.ACTION_SCREEN_OFF);
+        registerReceiver(screenState, f);
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "ScreenLink:wifi");
+            wifiLock.acquire();
+        } catch (Exception e) { }
+
         startKeepAlive();
         inst = this;
         running = true;
@@ -257,6 +311,9 @@ public class CaptureService extends Service {
         inst = null;
         setPhoneMute(false);
         setNoNotif(false);
+        setKeepScreen(false);
+        try { unregisterReceiver(screenState); } catch (Exception e) { }
+        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception e) { }
         stopKeepAlive();
         try { if (server != null) server.close(); } catch (Exception e) { }
         Session c = current;

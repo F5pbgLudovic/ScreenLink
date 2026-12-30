@@ -1,0 +1,4 @@
+<resources>
+    <string name="shortcut_pc">Commander le PC</string>
+    <string name="shortcut_pc_long">Commander le PC depuis ce téléphone</string>
+</resources>
